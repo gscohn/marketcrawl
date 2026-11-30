@@ -212,3 +212,8 @@ def test_http_server_round_trip():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_handler_hangs_up_on_idle_connections():
+    handler = feedgen.make_http_handler(None)
+    assert handler.timeout == feedgen.CONNECTION_TIMEOUT == 15

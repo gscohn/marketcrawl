@@ -310,6 +310,11 @@ def test_cache_expiry_and_negative_cache():
     clock.t += 2
     res.resolve(ISS)
     assert len(fetcher.urls) == 2
+    # A forced look right after a fetch is ignored (the copy is brand new)...
+    res.resolve(ISS, force=True)
+    assert len(fetcher.urls) == 2
+    # ...but once the copy is old enough, it really goes out again.
+    clock.t += fa.FORCE_REFETCH_MIN_AGE + 1
     res.resolve(ISS, force=True)
     assert len(fetcher.urls) == 3
     # Failures: remembered for DID_NEGATIVE_TTL only.
@@ -370,6 +375,8 @@ def test_address_check():
     assert not fa._address_ok("127.0.0.1")
     assert not fa._address_ok(_ip(10, 1, 2, 3))
     assert not fa._address_ok(_ip(169, 254, 1, 1))
+    assert not fa._address_ok(_ip(100, 64, 0, 1))  # shared / carrier-grade NAT
+    assert not fa._address_ok(_ip(100, 127, 255, 254))
     assert not fa._address_ok("::1")
     assert not fa._address_ok("0.0.0.0")
     assert fa._address_ok(_ip(93, 184, 216, 34))
@@ -380,3 +387,57 @@ def test_safe_fetch_refuses_bad_urls_without_network():
                 "https://feed.example.com:8443/x"):
         with pytest.raises(fa.FetchError):
             fa.safe_fetch_json(url)
+
+
+def test_forced_refetch_never_follows_a_fresh_fetch():
+    # The first look fetched the document in this very call chain; asking
+    # again "just in case" must not go out to the network a second time.
+    res, fetcher, clock = _resolver()
+    res.resolve(ISS)
+    res.resolve(ISS, force=True)
+    res.resolve(ISS, force=True)
+    assert len(fetcher.urls) == 1
+
+
+def test_failed_forced_fetch_keeps_the_good_copy():
+    docs = {PLC_URL: _load("did_plc_doc.json")}
+    res, fetcher, clock = _resolver(docs)
+    good = res.resolve(ISS)
+    assert good is not None
+    clock.t += fa.FORCE_REFETCH_MIN_AGE + 1
+    del docs[PLC_URL]  # the directory now fails
+    assert res.resolve(ISS, force=True) is None
+    assert len(fetcher.urls) == 2
+    # The saved copy survived: a normal look is answered without fetching.
+    assert res.resolve(ISS) == good
+    assert len(fetcher.urls) == 2
+
+
+class _SlowResponse:
+    status_code = 200
+
+    def __init__(self, clock):
+        self._clock = clock
+
+    def iter_content(self, chunk_size):
+        while True:
+            self._clock.t += 3  # each little piece takes 3 seconds to arrive
+            yield b" "
+
+    def close(self):
+        pass
+
+
+def test_safe_fetch_has_an_overall_deadline(monkeypatch):
+    import requests
+    import socket
+
+    clock = Clock()
+    clock.t = 0.0
+    monkeypatch.setattr(socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", (_ip(93, 184, 216, 34), 443))])
+    monkeypatch.setattr(requests, "get", lambda *a, **k: _SlowResponse(clock))
+    with pytest.raises(fa.FetchError, match="too slow"):
+        fa.safe_fetch_json("https://feed.example.com/x", clock=lambda: clock.t)
+    # 3s a piece against an 8s budget: stopped on the third piece, not later.
+    assert clock.t == 9

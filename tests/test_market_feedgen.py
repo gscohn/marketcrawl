@@ -7,6 +7,7 @@ import logging
 import pathlib
 import sqlite3
 import threading
+import time
 
 from sportscrawl import market_feedgen as mf
 from sportscrawl.feedgen import FeedApp
@@ -472,3 +473,45 @@ def test_feed_config():
         except mf.ConfigError:
             continue
         raise AssertionError("accepted %r" % bad)
+
+
+def test_search_client_concurrent_401s_relogin_once():
+    from sportscrawl.chat import Unauthorized
+
+    class Rejecting(FakeTransport):
+        """Rejects the first token it ever handed out, accepts later ones."""
+
+        def __init__(self):
+            super().__init__()
+            self.count = 0
+
+        def __call__(self, method, url, headers, payload, params=None):
+            if url.endswith("createSession"):
+                with self.lock:
+                    self.count += 1
+                    number = self.count
+                super().__call__(method, url, headers, payload, params)
+                return {"accessJwt": "token-%d" % number,
+                        "did": "did:plc:exampleexampleexampleexa"}
+            if (headers or {}).get("Authorization") == "Bearer token-1":
+                time.sleep(0.05)  # let every thread get its 401 together
+                raise Unauthorized("expired")
+            return super().__call__(method, url, headers, payload, params)
+
+    transport = Rejecting()
+    client = mf.SearchClient("bot", "pw", transport=transport, pds="https://bot-pds.example.com")
+    client.login()  # token-1
+    gate = threading.Barrier(8)
+    results = []
+
+    def work():
+        gate.wait()
+        results.append(client.search_posts("$NVDA", 5))
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(results) == 8
+    assert len(transport.logins()) == 2  # the first login plus exactly one re-login

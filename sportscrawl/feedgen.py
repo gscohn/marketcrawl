@@ -32,6 +32,7 @@ except ImportError:  # pragma: no cover
     Protocol = object  # type: ignore
 
 DEFAULT_LIMIT = 30
+CONNECTION_TIMEOUT = 15  # seconds a connection may sit idle before we hang up
 MAX_LIMIT = 100
 SKELETON_NSID = "app.bsky.feed.getFeedSkeleton"
 DESCRIBE_NSID = "app.bsky.feed.describeFeedGenerator"
@@ -246,6 +247,9 @@ def make_http_handler(app: FeedApp):
     """Build a request-handler class that serves `app` as JSON."""
 
     class Handler(BaseHTTPRequestHandler):
+        # Drop a connection that goes quiet, so it can't hold a thread forever.
+        timeout = CONNECTION_TIMEOUT
+
         def _serve(self) -> None:
             status, body = app.handle(self.command, self.path, dict(self.headers))
             payload = json.dumps(body).encode("utf-8")

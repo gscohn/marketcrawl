@@ -148,3 +148,16 @@ def test_runner_builds_with_login_without_logging_in():
     config = mf.feed_config(env, "x.db")
     app = run_market_feedgen.build_app(config, env, serving=True)
     assert app.feed_uris == [config.feed_uri]
+
+
+def test_watchlist_refuses_when_login_lands_on_the_bots_account():
+    class Wrong(Spy):
+        def __init__(self, identifier, password):
+            super().__init__(identifier, password)
+            self.did = BOT  # the login turned out to be the bot's account
+
+    for env in (_watch_env(FEEDGEN_PUBLISHER_DID=BOT), _watch_env(BSKY_IDENTIFIER=BOT)):
+        Spy.instances.clear()
+        Wrong.instances = Spy.instances
+        assert watchlist.main(["set", "nvda", "--apply"], env=env, client_factory=Wrong) == 2
+        assert [c[0] for c in Spy.instances[0].calls] == ["login"]  # nothing written

@@ -25,6 +25,16 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/home/marketcrawl
 PrivateTmp=true
+# Home folders are read-only except the one path listed just above.
+ProtectHome=read-only
+# No access to hardware devices (it only needs the network).
+PrivateDevices=true
+# It may only open internet, local-network and local-socket connections.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# If it ever leaks memory, stop it at 512 MB instead of starving the server.
+MemoryMax=512M
+# Cap on threads/processes, so a flood of requests can't fork-bomb the box.
+TasksMax=256
 
 [Install]
 WantedBy=multi-user.target

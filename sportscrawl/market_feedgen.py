@@ -36,6 +36,7 @@ from . import market_repo
 from .config import load_env_file
 from .feedgen import merge_newest_first
 from .feedgen_auth import DidResolver, safe_fetch_json, safe_host
+from .chat import Unauthorized
 from .http import FetchError
 from .market_commands import MAX_TICKERS, SYMBOL, clean_symbol
 from .market_post import CASHTAG, PostClient, cashtag
@@ -217,6 +218,10 @@ class SearchClient(PostClient):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._lock = threading.RLock()
+        # Counts logins. A thread notes the number when it takes the token;
+        # if the number has moved on by the time it gets the lock, somebody
+        # else already logged in again and it just uses the new token.
+        self._logins = 0
 
     @property
     def pds(self) -> str:
@@ -225,7 +230,27 @@ class SearchClient(PostClient):
 
     def login(self) -> str:
         with self._lock:
-            return super().login()
+            did = super().login()
+            self._logins += 1
+            return did
+
+    def _call(self, method, nsid, payload=None, params=None):
+        """Like the original, but a rejected token is replaced under the lock
+        and only once, however many threads were rejected together."""
+        url = "%s/xrpc/%s" % (self.pds, nsid)
+        with self._lock:
+            headers = self._headers()  # may log in (which counts as a login)
+            seen = self._logins
+        try:
+            return self._transport(method, url, headers, payload, params)
+        except Unauthorized:
+            with self._lock:
+                if self._logins == seen:  # nobody has fixed it yet: we do
+                    self._access = None
+                    self.login()
+                headers = self._headers()
+            # One retry only; a second 401 means the password itself is bad.
+            return self._transport(method, url, headers, payload, params)
 
     def _headers(self) -> dict:
         with self._lock:

@@ -64,6 +64,12 @@ def main(argv=None, env=None, client_factory=None, now=None) -> int:
     client = (client_factory or mf.RecordClient)(identifier, password)
     try:
         did = client.login()
+        # Belt and braces: whatever the identifier said, never write into the
+        # feed publisher's or the bot's own account.
+        forbidden = {env.get("FEEDGEN_PUBLISHER_DID"), (env.get("BSKY_IDENTIFIER") or "").strip()} - {None, ""}
+        if did in forbidden:
+            print("that login is the bot's account, not yours", file=sys.stderr)
+            return 2
         if args.action == "show":
             value = client.get_record(did, mf.WATCHLIST_COLLECTION, mf.WATCHLIST_RKEY)
             listed = mf.parse_watchlist(value)

@@ -30,6 +30,7 @@ import json
 import re
 import socket
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlsplit
@@ -56,6 +57,12 @@ DID_CACHE_MAX = 5000
 MAX_RESOLVES_PER_MINUTE = 60  # total outbound DID fetches, across everyone
 MAX_DOC_BYTES = 65536
 FETCH_TIMEOUT = (3, 5)  # (connect, read) seconds
+# Each timeout above is per step, so a server could drip one byte at a time
+# forever. This is the cap on the WHOLE download.
+FETCH_DEADLINE_SECONDS = 8
+# A forced re-fetch (key rotation check) only happens if the saved copy is at
+# least this old, so a stranger can't use it to make us hammer the directory.
+FORCE_REFETCH_MIN_AGE = 60  # seconds
 
 PLC_DIRECTORY = "https://plc.directory"
 
@@ -178,18 +185,16 @@ def safe_host(host: str) -> bool:
 
 
 def _address_ok(address: str) -> bool:
+    """Only truly public addresses pass. is_global is False for private,
+    loopback, link-local, reserved and "shared" (carrier-grade NAT, also used by
+    some VPNs) ranges; multicast is refused too."""
     ip = ipaddress.ip_address(address.split("%")[0])
-    return not (
-        ip.is_loopback
-        or ip.is_private
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    return ip.is_global and not ip.is_multicast
 
 
-def safe_fetch_json(url: str) -> Dict[str, Any]:
+def safe_fetch_json(
+    url: str, clock: Callable[[], float] = time.monotonic
+) -> Dict[str, Any]:
     """GET a small JSON object over HTTPS, refusing anything inward-facing.
 
     HTTPS only, no redirects, short timeouts, and the body is read in pieces
@@ -198,6 +203,9 @@ def safe_fetch_json(url: str) -> Dict[str, Any]:
     Residual risk: we check the host's addresses and then let `requests`
     connect, so a hostile DNS server could answer differently the second time
     ("DNS rebinding"). The caps and the rate limit keep that small.
+
+    The whole download must finish within FETCH_DEADLINE_SECONDS (`clock` is
+    only replaceable so tests can fake the passing of time).
     """
     import requests  # imported here so this file loads without it
 
@@ -211,6 +219,7 @@ def safe_fetch_json(url: str) -> Dict[str, Any]:
         raise FetchError("dns failure")
     if not infos or not all(_address_ok(info[4][0]) for info in infos):
         raise FetchError("refused address")
+    started = clock()
     try:
         response = requests.get(
             url,
@@ -229,6 +238,8 @@ def safe_fetch_json(url: str) -> Dict[str, Any]:
             body += chunk
             if len(body) > MAX_DOC_BYTES:
                 raise FetchError("document too large")
+            if clock() - started > FETCH_DEADLINE_SECONDS:
+                raise FetchError("too slow")
     except requests.RequestException:
         raise FetchError("read failed")
     finally:
@@ -298,13 +309,11 @@ class DidResolver:
         clock: Callable[[], float] = None,
         ttl: int = DID_CACHE_TTL,
     ) -> None:
-        import time
-
         self._fetch = fetch_json
         self._clock = clock or time.time
         self._ttl = ttl
         self._lock = threading.Lock()
-        # did -> (expires_at, DidDoc or None); oldest entries come first.
+        # did -> (expires_at, DidDoc or None, fetched_at); oldest entries first.
         self._cache = collections.OrderedDict()  # type: collections.OrderedDict
         self._fetch_times = collections.deque()  # type: collections.deque
 
@@ -321,7 +330,7 @@ class DidResolver:
 
     def _store(self, did: str, doc: Optional[DidDoc], ttl: float, now: float) -> None:
         self._cache.pop(did, None)
-        self._cache[did] = (now + ttl, doc)
+        self._cache[did] = (now + ttl, doc, now)
         while len(self._cache) > DID_CACHE_MAX:
             self._cache.popitem(last=False)  # drop the oldest
 
@@ -336,7 +345,14 @@ class DidResolver:
         with self._lock:
             entry = self._cache.get(did)
             if entry is not None and entry[0] > now:
-                if not force or entry[1] is None:
+                # A forced look is only worth it when the saved copy is old
+                # enough that the key may really have changed since. A copy
+                # fetched moments ago (even in this same request) is final.
+                if (
+                    not force
+                    or entry[1] is None
+                    or now - entry[2] < FORCE_REFETCH_MIN_AGE
+                ):
                     return entry[1]
             # Politeness limit on real outbound fetches.
             while self._fetch_times and self._fetch_times[0] <= now - 60:
@@ -351,6 +367,10 @@ class DidResolver:
         except Exception:
             doc = None
         with self._lock:
+            old = self._cache.get(did)
+            if doc is None and force and old is not None and old[1] is not None:
+                # A failed forced look must not wipe out a good saved copy.
+                return None
             self._store(did, doc, self._ttl if doc else DID_NEGATIVE_TTL, now)
         return doc
 
