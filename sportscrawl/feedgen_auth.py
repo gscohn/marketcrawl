@@ -25,10 +25,12 @@ from __future__ import annotations
 import base64
 import binascii
 import collections
+import http.client
 import ipaddress
 import json
 import re
 import socket
+import ssl
 import threading
 import time
 from dataclasses import dataclass
@@ -192,58 +194,140 @@ def _address_ok(address: str) -> bool:
     return ip.is_global and not ip.is_multicast
 
 
-def safe_fetch_json(
-    url: str, clock: Callable[[], float] = time.monotonic
-) -> Dict[str, Any]:
-    """GET a small JSON object over HTTPS, refusing anything inward-facing.
+def _open_tls(host: str, port: int = 443) -> socket.socket:
+    """Open a checked, encrypted connection to `host` (the production way).
 
-    HTTPS only, no redirects, short timeouts, and the body is read in pieces
-    and cut off at MAX_DOC_BYTES. Raises FetchError for any problem.
-
-    Residual risk: we check the host's addresses and then let `requests`
-    connect, so a hostile DNS server could answer differently the second time
-    ("DNS rebinding"). The caps and the rate limit keep that small.
-
-    The whole download must finish within FETCH_DEADLINE_SECONDS (`clock` is
-    only replaceable so tests can fake the passing of time).
+    Plain words: we look the name up ourselves, refuse the whole answer if ANY
+    address in it is not a truly public one, and then connect to the very IP
+    we just checked. Because we never ask DNS a second time, a hostile DNS
+    server can't show us a safe address for the check and a private one for
+    the connection ("DNS rebinding"). The certificate and the host name are
+    still verified by the default TLS settings.
     """
-    import requests  # imported here so this file loads without it
-
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    if parts.scheme != "https" or parts.netloc != host or not safe_host(host):
-        raise FetchError("refused url")
     try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
         raise FetchError("dns failure")
     if not infos or not all(_address_ok(info[4][0]) for info in infos):
         raise FetchError("refused address")
-    started = clock()
+    last_error = None  # type: Optional[Exception]
+    for family, kind, proto, _name, address in infos:
+        raw = socket.socket(family, kind, proto)
+        try:
+            raw.settimeout(FETCH_TIMEOUT[0])
+            raw.connect(address)  # the IP we validated, not the name
+            raw.settimeout(FETCH_TIMEOUT[1])
+            context = ssl.create_default_context()  # keeps certificate checks
+            return context.wrap_socket(raw, server_hostname=host)
+        except Exception as exc:
+            last_error = exc
+            raw.close()
+    raise FetchError("connect failed: %s" % type(last_error).__name__)
+
+
+# At most this many downloads may be in flight at once; extra callers fail fast
+# instead of piling up threads behind slow servers.
+MAX_CONCURRENT_FETCHES = 8
+_fetch_slots = threading.BoundedSemaphore(MAX_CONCURRENT_FETCHES)
+_READ_PIECE = 4096
+
+
+def safe_fetch_json(
+    url: str,
+    opener: Callable[[str, int], socket.socket] = _open_tls,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """GET a small JSON object over HTTPS, refusing anything inward-facing.
+
+    HTTPS only, no redirects (a 3xx counts as a failure), only status 200, and
+    the body is read in small pieces and cut off at MAX_DOC_BYTES. Raises
+    FetchError for any problem.
+
+    The whole thing (lookup, connect, headers, body) must finish within
+    `deadline` seconds (default FETCH_DEADLINE_SECONDS). A little watchdog
+    timer cuts the socket when time is up, which makes any read that is stuck
+    waiting for a slow server fail right away.
+
+    `opener` makes the connection; tests swap it for a plain local one. The
+    default checks every address and connects to the checked IP (see _open_tls).
+    """
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme != "https" or parts.netloc != host or not safe_host(host):
+        raise FetchError("refused url")
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    if not _fetch_slots.acquire(blocking=False):
+        raise FetchError("too many fetches at once")
+    holder = {}  # type: Dict[str, Any]
+    timed_out = threading.Event()
+
+    def cut_off() -> None:
+        timed_out.set()
+        sock = holder.get("sock")
+        if sock is not None:
+            try:
+                # Call the plain-socket version directly: it works even while
+                # another thread is blocked inside a TLS read.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                pass
+
+    timer = threading.Timer(
+        FETCH_DEADLINE_SECONDS if deadline is None else deadline, cut_off
+    )
+    timer.daemon = True
+    timer.start()
+    conn = None
     try:
-        response = requests.get(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            timeout=FETCH_TIMEOUT,
-            allow_redirects=False,
-            stream=True,
-        )
-    except requests.RequestException:
-        raise FetchError("request failed")
-    try:
-        if response.status_code != 200:
-            raise FetchError("bad status")
-        body = b""
-        for chunk in response.iter_content(chunk_size=8192):
-            body += chunk
-            if len(body) > MAX_DOC_BYTES:
-                raise FetchError("document too large")
-            if clock() - started > FETCH_DEADLINE_SECONDS:
+        try:
+            sock = opener(host, 443)
+            holder["sock"] = sock
+            if timed_out.is_set():
+                cut_off()
                 raise FetchError("too slow")
-    except requests.RequestException:
-        raise FetchError("read failed")
+            conn = http.client.HTTPSConnection(host, 443, timeout=FETCH_TIMEOUT[1])
+            conn.sock = sock  # already connected: http.client won't dial again
+            conn.request(
+                "GET",
+                path,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json",
+                    "Connection": "close",
+                },
+            )
+            response = conn.getresponse()
+            if response.status != 200:  # includes every redirect (3xx)
+                raise FetchError("bad status")
+            body = b""
+            while True:
+                chunk = response.read(_READ_PIECE)
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) > MAX_DOC_BYTES:
+                    raise FetchError("document too large")
+        except FetchError:
+            if timed_out.is_set():
+                raise FetchError("too slow")
+            raise
+        except (OSError, http.client.HTTPException):
+            raise FetchError("too slow" if timed_out.is_set() else "request failed")
+        if timed_out.is_set():  # the cut-off made the read end early
+            raise FetchError("too slow")
     finally:
-        response.close()
+        timer.cancel()
+        if conn is not None:
+            conn.close()
+        sock = holder.get("sock")
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        _fetch_slots.release()
     try:
         data = json.loads(body.decode("utf-8"))
     except ValueError:

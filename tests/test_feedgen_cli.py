@@ -161,3 +161,26 @@ def test_watchlist_refuses_when_login_lands_on_the_bots_account():
         Wrong.instances = Spy.instances
         assert watchlist.main(["set", "nvda", "--apply"], env=env, client_factory=Wrong) == 2
         assert [c[0] for c in Spy.instances[0].calls] == ["login"]  # nothing written
+
+
+def test_watchlist_refuses_when_the_session_handle_is_the_bots():
+    class SameHandle(Spy):
+        def __init__(self, identifier, password):
+            super().__init__(identifier, password)
+            self.handle = "Bot.example.com"  # different DID text, but the bot's handle
+
+    env = _watch_env(BSKY_IDENTIFIER="@bot.example.com")
+    env["WATCHLIST_IDENTIFIER"] = "someone.else.example.com"
+    Spy.instances.clear()
+    SameHandle.instances = Spy.instances
+    assert watchlist.main(["set", "nvda", "--apply"], env=env, client_factory=SameHandle) == 2
+    assert [c[0] for c in Spy.instances[0].calls] == ["login"]  # nothing written
+
+
+def test_record_client_remembers_the_session_handle():
+    def transport(method, url, headers, payload, params=None):
+        return {"accessJwt": "a.b.c", "did": YOU, "handle": "me.example.com"}
+
+    client = mf.RecordClient("me", "pw", transport=transport, pds="https://pds.example.com")
+    assert client.login() == YOU
+    assert client.handle == "me.example.com"

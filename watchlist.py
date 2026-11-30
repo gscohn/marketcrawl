@@ -67,7 +67,9 @@ def main(argv=None, env=None, client_factory=None, now=None) -> int:
         # Belt and braces: whatever the identifier said, never write into the
         # feed publisher's or the bot's own account.
         forbidden = {env.get("FEEDGEN_PUBLISHER_DID"), (env.get("BSKY_IDENTIFIER") or "").strip()} - {None, ""}
-        if did in forbidden:
+        # The handle the server reports must not be the bot's either.
+        handle = (getattr(client, "handle", None) or "").strip().lstrip("@").lower()
+        if did in forbidden or (bot and handle == bot):
             print("that login is the bot's account, not yours", file=sys.stderr)
             return 2
         if args.action == "show":

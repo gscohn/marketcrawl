@@ -268,6 +268,31 @@ class SearchClient(PostClient):
 class RecordClient(PostClient):
     """Read and write records in the logged-in account (for the CLIs)."""
 
+    handle = None  # the handle the server reports after login ("who am I?")
+
+    def login(self) -> str:
+        """Like the original login, but it also keeps the handle that the
+        server's createSession answer carries, so a CLI can double-check
+        whose account this really is."""
+        real = self._transport
+        seen = {}
+
+        def spy(method, url, headers, payload, params=None):
+            reply = real(method, url, headers, payload, params)
+            if url.endswith("com.atproto.server.createSession") and isinstance(reply, dict):
+                seen["handle"] = reply.get("handle")
+            return reply
+
+        self._transport = spy
+        try:
+            did = super().login()
+        finally:
+            self._transport = real
+        handle = seen.get("handle")
+        self.handle = handle if isinstance(handle, str) else None
+        return did
+
+
     def put_record(self, collection: str, rkey: str, record: dict) -> dict:
         if self.did is None:
             self.login()

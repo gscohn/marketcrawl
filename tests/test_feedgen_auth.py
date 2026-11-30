@@ -413,31 +413,99 @@ def test_failed_forced_fetch_keeps_the_good_copy():
     assert len(fetcher.urls) == 2
 
 
-class _SlowResponse:
-    status_code = 200
+def _drip_server(payload, delay=0.2):
+    """A tiny local server that sends `payload` one byte at a time."""
+    import socket
+    import threading
+    import time
 
-    def __init__(self, clock):
-        self._clock = clock
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
 
-    def iter_content(self, chunk_size):
-        while True:
-            self._clock.t += 3  # each little piece takes 3 seconds to arrive
-            yield b" "
+    def serve():
+        try:
+            conn, _ = server.accept()
+            conn.recv(4096)  # the request
+            for i in range(len(payload)):
+                conn.sendall(payload[i:i + 1])
+                time.sleep(delay)
+            conn.close()
+        except OSError:
+            pass
+        finally:
+            server.close()
 
-    def close(self):
-        pass
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1]
 
 
-def test_safe_fetch_has_an_overall_deadline(monkeypatch):
-    import requests
+def _plain_opener(port):
     import socket
 
-    clock = Clock()
-    clock.t = 0.0
+    def opener(host, _port):
+        return socket.create_connection(("127.0.0.1", port), timeout=3)
+
+    return opener
+
+
+def test_safe_fetch_cuts_off_a_dripping_body():
+    import time
+
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+    port = _drip_server(head + b"{" + b" " * 200 + b"}")
+    started = time.monotonic()
+    with pytest.raises(fa.FetchError):
+        fa.safe_fetch_json("https://feed.example.com/x", opener=_plain_opener(port), deadline=1)
+    assert time.monotonic() - started < 2.5
+
+
+def test_safe_fetch_cuts_off_dripping_headers():
+    import time
+
+    port = _drip_server(b"HTTP/1.1 200 OK\r\n" + b"X-Pad: a\r\n" * 60 + b"\r\n{}")
+    started = time.monotonic()
+    with pytest.raises(fa.FetchError):
+        fa.safe_fetch_json("https://feed.example.com/x", opener=_plain_opener(port), deadline=1)
+    assert time.monotonic() - started < 2.5
+
+
+def test_safe_fetch_reads_a_quick_good_answer():
+    body = b'{"ok": true}'
+    port = _drip_server(
+        b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body, delay=0
+    )
+    got = fa.safe_fetch_json("https://feed.example.com/x", opener=_plain_opener(port))
+    assert got == {"ok": True}
+
+
+def test_safe_fetch_treats_redirects_as_failures():
+    port = _drip_server(b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example.com/\r\n\r\n", delay=0)
+    with pytest.raises(fa.FetchError, match="bad status"):
+        fa.safe_fetch_json("https://feed.example.com/x", opener=_plain_opener(port))
+
+
+def test_safe_fetch_fails_fast_when_all_slots_are_busy():
+    taken = 0
+    try:
+        while fa._fetch_slots.acquire(blocking=False):
+            taken += 1
+        with pytest.raises(fa.FetchError, match="too many"):
+            fa.safe_fetch_json("https://feed.example.com/x")
+    finally:
+        for _ in range(taken):
+            fa._fetch_slots.release()
+
+
+def test_production_opener_still_refuses_loopback(monkeypatch):
+    import socket
+
     monkeypatch.setattr(socket, "getaddrinfo",
-                        lambda *a, **k: [(2, 1, 6, "", (_ip(93, 184, 216, 34), 443))])
-    monkeypatch.setattr(requests, "get", lambda *a, **k: _SlowResponse(clock))
-    with pytest.raises(fa.FetchError, match="too slow"):
-        fa.safe_fetch_json("https://feed.example.com/x", clock=lambda: clock.t)
-    # 3s a piece against an 8s budget: stopped on the third piece, not later.
-    assert clock.t == 9
+                        lambda *a, **k: [(2, 1, 6, "", ("127.0.0.1", 443))])
+    with pytest.raises(fa.FetchError, match="refused address"):
+        fa.safe_fetch_json("https://feed.example.com/x")
+    # ... and one private address hiding among public ones spoils the lot.
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (2, 1, 6, "", (_ip(93, 184, 216, 34), 443)), (2, 1, 6, "", (_ip(10, 0, 0, 5), 443))])
+    with pytest.raises(fa.FetchError, match="refused address"):
+        fa.safe_fetch_json("https://feed.example.com/x")
