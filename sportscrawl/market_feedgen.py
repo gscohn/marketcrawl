@@ -114,11 +114,37 @@ def parse_watchlist(value: Any) -> Optional[List[str]]:
     return normalize_symbols(value["symbols"]) or None
 
 
-def keep_post(post: Any) -> bool:
-    """Should this search result be shown? Drops ticker-spam and labelled spam."""
+def mentions_cashtag(record: Any, symbol: str) -> bool:
+    """Does this post really name $SYMBOL?
+
+    ELI5: Bluesky's search treats "$META" like the plain word "meta", so a
+    search for $META also returns posts about Meta the company that never use
+    the cashtag. Keep a post only when its text has the cashtag, or the app
+    marked one as a tag (the clickable $META kind).
+    """
+    if not isinstance(record, dict):
+        return False
+    wanted = "$" + symbol.upper()
+    text = record.get("text")
+    if isinstance(text, str) and any(
+        match.group(2).upper() == wanted for match in CASHTAG.finditer(text)
+    ):
+        return True
+    for facet in record.get("facets") or []:
+        for feature in (facet.get("features") or []) if isinstance(facet, dict) else []:
+            if isinstance(feature, dict) and str(feature.get("tag", "")).upper() == wanted:
+                return True
+    return False
+
+
+def keep_post(post: Any, symbol: Optional[str] = None) -> bool:
+    """Should this search result be shown? Drops ticker-spam, labelled spam
+    and (when `symbol` is given) posts that don't actually use its cashtag."""
     if not isinstance(post, dict):
         return False
     record = post.get("record")
+    if symbol is not None and not mentions_cashtag(record, symbol):
+        return False
     text = record.get("text") if isinstance(record, dict) else None
     if isinstance(text, str):
         tags = {match.group(2).upper() for match in CASHTAG.finditer(text)}
@@ -155,11 +181,11 @@ def valid_howto(uri: Any) -> bool:
     return isinstance(uri, str) and bool(_HOWTO.match(uri))
 
 
-def post_items(posts: Any) -> List[Item]:
+def post_items(posts: Any, symbol: Optional[str] = None) -> List[Item]:
     """Search results -> [(epoch_ms, uri)], dropping filtered or unreadable ones."""
     items = []  # type: List[Item]
     for post in posts if isinstance(posts, list) else []:
-        if not keep_post(post):
+        if not keep_post(post, symbol):
             continue
         uri = post.get("uri")
         stamp = parse_indexed_at(post.get("indexedAt"))
@@ -435,7 +461,7 @@ class MarketFeed:
         if not allowed:
             return stale  # over the limit: old results beat none
         try:
-            items = post_items(self._search("$" + symbol, SEARCH_LIMIT))
+            items = post_items(self._search("$" + symbol, SEARCH_LIMIT), symbol)
         except Exception as exc:
             log.warning("search failed: %s", type(exc).__name__)
             return stale

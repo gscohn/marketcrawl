@@ -240,7 +240,8 @@ def test_search_budget_per_minute():
 
 
 def test_anonymous_first_page_has_howto_then_defaults():
-    posts = {"$" + s: [_post("at://x/app.bsky.feed.post/%s" % s, "2026-11-20T12:00:0%d.000Z" % i)]
+    posts = {"$" + s: [_post("at://x/app.bsky.feed.post/%s" % s, "2026-11-20T12:00:0%d.000Z" % i,
+                             "$%s up" % s)]
              for i, s in enumerate(mf.DEFAULT_SYMBOLS)}
     fakes = Fakes(posts=posts)
     feed, _, _ = _feed(fakes)
@@ -515,3 +516,21 @@ def test_search_client_concurrent_401s_relogin_once():
         t.join()
     assert len(results) == 8
     assert len(transport.logins()) == 2  # the first login plus exactly one re-login
+
+
+def test_only_posts_that_use_the_cashtag_are_kept():
+    # Search for "$META" also finds plain "Meta" posts: those must go.
+    plain = {"uri": "at://did:plc:example1/app.bsky.feed.post/a", "indexedAt": "2026-11-29T12:00:00Z",
+             "record": {"text": "Meta announced a new headset today"}}
+    in_text = {"uri": "at://did:plc:example2/app.bsky.feed.post/b", "indexedAt": "2026-11-29T12:01:00Z",
+               "record": {"text": "Buying more $meta on the dip"}}
+    in_facet = {"uri": "at://did:plc:example3/app.bsky.feed.post/c", "indexedAt": "2026-11-29T12:02:00Z",
+                "record": {"text": "META looks strong",
+                           "facets": [{"features": [{"$type": "app.bsky.richtext.facet#tag", "tag": "$META"}]}]}}
+    hashtag = {"uri": "at://did:plc:example4/app.bsky.feed.post/d", "indexedAt": "2026-11-29T12:03:00Z",
+               "record": {"text": "#meta news",
+                          "facets": [{"features": [{"$type": "app.bsky.richtext.facet#tag", "tag": "meta"}]}]}}
+    kept = [uri for _, uri in mf.post_items([plain, in_text, in_facet, hashtag], "META")]
+    assert kept == [in_text["uri"], in_facet["uri"]]
+    # Without a symbol (old callers) nothing changes.
+    assert len(mf.post_items([plain, in_text], None)) == 2
