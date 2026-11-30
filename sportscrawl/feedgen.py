@@ -231,8 +231,9 @@ class FeedApp:
             body["cursor"] = result["cursor"]
         # One privacy-safe line: no symbols, no DIDs.
         log.info(
-            "feed %s interests=%d posts=%d ms=%d",
+            "feed %s (token %s) interests=%d posts=%d ms=%d",
             "verified" if viewer else "anonymous",
+            "sent" if auth else "absent",
             len(interests),
             len(body["feed"]),
             int((self.clock() - started) * 1000),

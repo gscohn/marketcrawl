@@ -31,11 +31,14 @@ import json
 import re
 import socket
 import ssl
+import logging
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlsplit
+
+log = logging.getLogger(__name__)
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -574,54 +577,70 @@ def verify_service_jwt(
     """
     try:
         return _verify(token, audience, lxm, resolver, now)
-    except Exception:
+    except Exception as exc:
+        # Class name only: a message could quote part of the token.
+        log.info("token not verified: error %s", type(exc).__name__)
         return None
+
+
+def _reject(reason: str, payload=None) -> None:
+    """Log why a token was turned down, then say "not verified" (None).
+
+    ELI5: a silent "no" made a real reader look anonymous with no clue why.
+    This writes the reason plus the token's aud and lxm (which service and
+    which request it was made for). Never the token, never who it names.
+    """
+    aud = lxm = None
+    if isinstance(payload, dict):
+        aud, lxm = payload.get("aud"), payload.get("lxm")
+    log.info("token not verified: %s (aud=%s lxm=%s)", reason, aud, lxm)
+    return None
 
 
 def _verify(token, audience, lxm, resolver, now) -> Optional[str]:
     if not isinstance(token, str) or len(token.encode("utf-8", "replace")) > MAX_AUTH_HEADER:
-        return None
+        return _reject('header too long or missing', payload if 'payload' in locals() else None)
     scheme, _, jwt = token.partition(" ")
     if scheme != "Bearer" or not jwt or " " in jwt:
-        return None
+        return _reject('not a Bearer token', payload if 'payload' in locals() else None)
     parts = jwt.split(".")
     if len(parts) != 3:
-        return None
+        return _reject('not three parts', payload if 'payload' in locals() else None)
     try:
         header = _json_object(parts[0])
         payload = _json_object(parts[1])
         signature = _b64(parts[2])
     except ValueError:  # includes bad JSON and bad utf-8
-        return None
+        return _reject('bad encoding', payload if 'payload' in locals() else None)
     alg = header.get("alg")
     if not isinstance(alg, str) or alg not in _ALG_CURVE:
-        return None
+        return _reject('unsupported alg', payload if 'payload' in locals() else None)
     if header.get("typ") in BAD_TYPS:
-        return None
+        return _reject('refused typ', payload if 'payload' in locals() else None)
     if len(signature) != 64:
-        return None
+        return _reject('bad signature length', payload if 'payload' in locals() else None)
     iss = payload.get("iss")
     if (
         not isinstance(iss, str)
         or "#" in iss
         or not (iss.startswith("did:plc:") or iss.startswith("did:web:"))
     ):
-        return None
+        return _reject('bad iss', payload if 'payload' in locals() else None)
     if payload.get("aud") not in (audience, audience + "#bsky_fg"):
-        return None
+        return _reject('wrong aud', payload if 'payload' in locals() else None)
     exp = payload.get("exp")
     if isinstance(exp, bool) or not isinstance(exp, int):
-        return None
+        return _reject('bad exp', payload if 'payload' in locals() else None)
     if now > exp + CLOCK_SKEW_SECONDS:
-        return None
+        return _reject('expired', payload if 'payload' in locals() else None)
     if "iat" in payload:
         iat = payload["iat"]
         if isinstance(iat, bool) or not isinstance(iat, (int, float)):
-            return None
+            return _reject('bad iat', payload if 'payload' in locals() else None)
         if iat > now + CLOCK_SKEW_SECONDS:
-            return None
+            return _reject('iat in future', payload if 'payload' in locals() else None)
     if "lxm" in payload and payload["lxm"] != lxm:
-        return None
+        return _reject('wrong lxm', payload if 'payload' in locals() else None)
 
     signing_input = (parts[0] + "." + parts[1]).encode("ascii")
     if _signature_ok(resolver.resolve(iss), alg, signing_input, signature):
@@ -629,4 +648,4 @@ def _verify(token, audience, lxm, resolver, now) -> Optional[str]:
     # Maybe the account rotated its key: look again, once, bypassing the cache.
     if _signature_ok(resolver.resolve(iss, force=True), alg, signing_input, signature):
         return iss
-    return None
+    return _reject('signature did not verify', payload if 'payload' in locals() else None)
