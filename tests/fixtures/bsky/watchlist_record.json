@@ -1,0 +1,9 @@
+{
+  "$type": "com.example.marketcrawl.watchlist",
+  "symbols": [
+    "nvda", "$aapl", "AAPL", "^GSPC", "BRK-B", "SHOP.TO", "not a symbol!!", "", 12345, null,
+    "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AMD", "INTC", "ORCL", "CRM", "ADBE",
+    "NFLX", "PYPL", "UBER", "COST", "WMT", "DIS", "BA", "KO", "PEP", "NKE", "SBUX", "F"
+  ],
+  "updatedAt": "2026-11-20T12:00:00.000Z"
+}

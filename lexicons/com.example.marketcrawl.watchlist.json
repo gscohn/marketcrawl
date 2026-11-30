@@ -1,0 +1,23 @@
+{
+  "lexicon": 1,
+  "id": "com.example.marketcrawl.watchlist",
+  "description": "A reader's list of stock symbols for the My tickers feed. PLACEHOLDER name: rename it before anyone but the operator writes records.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "literal:self",
+      "record": {
+        "type": "object",
+        "required": ["symbols", "updatedAt"],
+        "properties": {
+          "symbols": {
+            "type": "array",
+            "maxLength": 20,
+            "items": { "type": "string", "maxLength": 10 }
+          },
+          "updatedAt": { "type": "string", "format": "datetime" }
+        }
+      }
+    }
+  }
+}

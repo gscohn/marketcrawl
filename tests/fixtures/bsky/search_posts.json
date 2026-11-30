@@ -1,0 +1,36 @@
+{
+  "posts": [
+    {
+      "uri": "at://did:plc:exampleexampleexampleexa/app.bsky.feed.post/3aaa",
+      "indexedAt": "2026-11-20T12:00:03.500Z",
+      "record": { "text": "Big day for $NVDA today" }
+    },
+    {
+      "uri": "at://did:plc:exampleexampleexampleexa/app.bsky.feed.post/3bbb",
+      "indexedAt": "2026-11-20T12:00:02.000Z",
+      "record": { "text": "Five names: $AAPL $MSFT $AMZN $GOOG $META" }
+    },
+    {
+      "uri": "at://did:plc:exampleexampleexampleexa/app.bsky.feed.post/3ccc",
+      "indexedAt": "2026-11-20T12:00:01.000Z",
+      "record": { "text": "Six names: $AAPL $MSFT $AMZN $GOOG $META $TSLA" }
+    },
+    {
+      "uri": "at://did:plc:exampleexampleexampleexa/app.bsky.feed.post/3ddd",
+      "indexedAt": "2026-11-20T12:00:00.500Z",
+      "record": { "text": "Buy $NVDA now!!!" },
+      "labels": [{ "val": "spam" }]
+    },
+    {
+      "uri": "at://did:plc:exampleexampleexampleexa/app.bsky.feed.post/3eee",
+      "indexedAt": "2026-11-20T12:00:00.250Z",
+      "record": { "text": "$nvda and $NVDA again, one name only" },
+      "labels": [{ "val": "some-other-label" }]
+    },
+    {
+      "uri": "at://did:plc:exampleexampleexampleexa/app.bsky.feed.post/3fff",
+      "indexedAt": "not a time",
+      "record": { "text": "$NVDA but nobody can say when" }
+    }
+  ]
+}
