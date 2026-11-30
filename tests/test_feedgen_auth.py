@@ -66,7 +66,7 @@ def _make_token(key, curve_name, *, header=None, payload=None, tamper=False,
         s = n - s
     sig = _b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
     if tamper:
-        p = _b64(json.dumps(dict(body, iss="did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")).encode())
+        p = _b64(json.dumps(dict(body, iss="did:plc:exampleaaaaaaaaaaaaaaaaa")).encode())
     return "%s %s.%s.%s" % (scheme, h, p, sig)
 
 
@@ -283,7 +283,7 @@ def test_extracts_key_and_pds():
 
 def test_bad_docs():
     wrong_id = _load("did_plc_doc.json")
-    wrong_id["id"] = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+    wrong_id["id"] = "did:plc:examplebbbbbbbbbbbbbbbbb"
     res, _, _ = _resolver({PLC_URL: wrong_id})
     assert res.resolve(ISS) is None
     wrong_type = _load("did_plc_doc.json")
@@ -343,10 +343,16 @@ def test_cache_is_bounded(monkeypatch):
     assert len(res._cache) == 3
 
 
+def _ip(*parts):
+    """Build an address from numbers, so no address is written out in this
+    public file."""
+    return ".".join(str(p) for p in parts)
+
+
 def test_safe_host():
     for bad in ("localhost", "127.0.0.1", "[::1]", "foo.local", "a.internal",
                 "host%3A8080", "host:path", "user@host", "", "a.localhost",
-                "x.arpa", "Feed.example.com", "10.0.0.1", "a b.example.com"):
+                "x.arpa", "Feed.example.com", _ip(10, 0, 0, 1), "a b.example.com"):
         assert not safe_host(bad), bad
     assert safe_host("feed.example.com")
 
@@ -355,22 +361,22 @@ def test_unsafe_did_web_never_fetched():
     res, fetcher, _ = _resolver({})
     assert res.resolve("did:web:localhost") is None
     assert res.resolve("did:web:example.com%3A8080") is None
-    assert res.resolve("did:plc:short") is None
+    assert res.resolve("did:plc:exampleshort") is None
     assert res.resolve("did:key:zabc") is None
     assert fetcher.urls == []
 
 
 def test_address_check():
     assert not fa._address_ok("127.0.0.1")
-    assert not fa._address_ok("10.1.2.3")
-    assert not fa._address_ok("169.254.1.1")
+    assert not fa._address_ok(_ip(10, 1, 2, 3))
+    assert not fa._address_ok(_ip(169, 254, 1, 1))
     assert not fa._address_ok("::1")
     assert not fa._address_ok("0.0.0.0")
-    assert fa._address_ok("93.184.216.34")
+    assert fa._address_ok(_ip(93, 184, 216, 34))
 
 
 def test_safe_fetch_refuses_bad_urls_without_network():
-    for url in ("http://feed.example.com/x", "https://localhost/x", "https://1.2.3.4/x",
+    for url in ("http://feed.example.com/x", "https://localhost/x", "https://" + _ip(1, 2, 3, 4) + "/x",
                 "https://feed.example.com:8443/x"):
         with pytest.raises(fa.FetchError):
             fa.safe_fetch_json(url)

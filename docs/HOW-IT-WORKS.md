@@ -243,6 +243,65 @@ to the latest code on GitHub. Logs: `journalctl -u marketcrawl-poller` (or
 into `/home/marketcrawl/backups` and kept for 14 days; keep a copy off the
 machine too (for example, your hosting provider's backups).
 
+## My tickers feed
+
+A Bluesky *custom feed* is a tab people can pin in the app. The app doesn't
+store its posts: it asks a small web service "which posts should this person
+see?", and the service answers with a plain list of post addresses.
+`run_market_feedgen.py` is that service. The "My tickers" feed shows recent
+posts that mention the stocks *you* care about.
+
+**Where your list comes from**, first match wins:
+
+1. **Your watchlist record.** A small public record in your own Bluesky
+   account (`com.example.marketcrawl.watchlist`, a placeholder name to change
+   before anyone else uses it; see `lexicons/`). Set it with `watchlist.py`.
+2. **The stocks you follow by DM** with the bot. This is only used when the
+   request carried a signed token from the Bluesky app proving it really is
+   you (`feedgen_auth.py` checks the signature against your account's public
+   key). Paused followers count too: pausing stops messages, and showing
+   posts isn't messaging.
+3. **A few big names** (NVDA, AAPL and friends), for everyone else. On the
+   first page, people in this group also get one how-to post pinned on top
+   when `FEED_HOWTO_URI` is set.
+
+Posts are found by searching Bluesky for `$NVDA`-style cashtags with the
+bot's own login, newest first, and results are remembered for a couple of
+minutes. Posts that name more than five tickers, or that Bluesky has labelled
+spam, are left out. Indexes and symbols like BRK-B can't be searched as
+cashtags, so they are skipped.
+
+**Privacy.** The watchlist record is public: anyone can read it, so don't put
+anything in it you wouldn't post. Your DM list never leaves the server: it is
+read only to build your own feed, and only for a verified request. The server's
+logs hold counts and class names, never a symbol or an account.
+
+**Settings** (real environment or `.env`; not in `.env.example`, which belongs
+to the original project):
+
+| Setting | Meaning |
+|---|---|
+| `FEEDGEN_HOSTNAME` | the public host name serving the feed (required) |
+| `FEEDGEN_PUBLISHER_DID` | the bot's DID; makes up the feed's address (required) |
+| `FEEDGEN_BIND_HOST`, `FEEDGEN_PORT` | where it listens (default `127.0.0.1`, `8090`) |
+| `FEED_HOWTO_URI` | an `at://` post address to pin first for people with no list |
+| `WATCHLIST_IDENTIFIER`, `WATCHLIST_APP_PASSWORD` | *your* account (its DID) and an app password, for `watchlist.py` only. It refuses the bot's account |
+
+**The tools** all do a dry run (print what they would do) unless given
+`--apply`:
+
+- `python feedgen.py publish` shows the feed record; `--apply` writes it to the
+  bot's account.
+- `python feedgen.py check <did-or-handle>` prints what the feed would show
+  one account, on your own terminal.
+- `python watchlist.py show | set NVDA AAPL | clear` edits your own watchlist.
+- `python run_market_feedgen.py --once-request /.well-known/did.json` answers
+  one request and exits, as a smoke test.
+
+`deploy/market/marketcrawl-feedgen.service` and
+`deploy/market/Caddyfile.feedgen.example` are templates. The setup and deploy
+scripts do not install them; going live is a separate, manual step.
+
 ## Known limits
 
 - **The calendar is typed in by hand** and covers 2026–2027. After that it
