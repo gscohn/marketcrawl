@@ -593,3 +593,23 @@ def test_failed_timer_start_releases_the_slot(monkeypatch):
         fa.safe_fetch_json("https://feed.example.com/x")
     monkeypatch.undo()
     _assert_all_slots_free()
+
+
+def test_own_socket_connection_leaves_our_socket_open():
+    # Regression: http.client closes its socket when a server replies
+    # "Connection: close", which broke every real DID lookup (the next
+    # settimeout hit a closed socket). Our connection must only let go.
+    import socket as _socket
+    from sportscrawl.feedgen_auth import _OwnSocketConnection
+
+    a, b = _socket.socketpair()
+    try:
+        conn = _OwnSocketConnection("example.com", 443)
+        conn.sock = a
+        conn.close()
+        assert conn.sock is None
+        assert a.fileno() != -1  # still open: safe_fetch_json closes it later
+        a.settimeout(1.0)  # what failed before the fix
+    finally:
+        a.close()
+        b.close()

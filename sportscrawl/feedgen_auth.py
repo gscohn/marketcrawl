@@ -279,6 +279,24 @@ _fetch_slots = threading.BoundedSemaphore(MAX_CONCURRENT_FETCHES)
 _READ_PIECE = 4096
 
 
+class _OwnSocketConnection(http.client.HTTPSConnection):
+    """An https connection that never closes the socket we handed it.
+
+    ELI5: when a server says "Connection: close", Python's http library shuts
+    the socket as soon as the reply's headers arrive. We still need that
+    socket afterwards, to cap each read with a timeout and so the watchdog can
+    cut a slow download off. So this version just lets go of the socket, and
+    safe_fetch_json closes it itself at the very end.
+    """
+
+    def close(self) -> None:
+        self.sock = None
+        response = self._HTTPConnection__response
+        if response is not None:
+            self._HTTPConnection__response = None
+            response.close()
+
+
 def safe_fetch_json(
     url: str,
     opener: Callable[..., socket.socket] = _open_tls,
@@ -345,7 +363,7 @@ def safe_fetch_json(
             if timed_out.is_set():
                 cut_off()
                 raise FetchError("too slow")
-            conn = http.client.HTTPSConnection(host, 443, timeout=FETCH_TIMEOUT[1])
+            conn = _OwnSocketConnection(host, 443, timeout=FETCH_TIMEOUT[1])
             conn.sock = sock  # already connected: http.client won't dial again
             sock.settimeout(_clamp(FETCH_TIMEOUT[1], time_left))
             conn.request(
