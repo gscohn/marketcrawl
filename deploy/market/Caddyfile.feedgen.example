@@ -1,0 +1,10 @@
+# Example Caddy config for the "My tickers" feed. Not installed by anything.
+#
+# Caddy is a web server that gets an https certificate by itself. Bluesky only
+# talks to feeds over https, so this sits in front of run_market_feedgen.py
+# (which listens on 127.0.0.1 only). Set FEEDGEN_HOSTNAME in Caddy's
+# environment to the host name you point at this machine; it must be the same
+# value as FEEDGEN_HOSTNAME in the bot's .env.
+{$FEEDGEN_HOSTNAME} {
+	reverse_proxy 127.0.0.1:8090
+}
