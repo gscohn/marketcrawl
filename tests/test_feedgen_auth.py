@@ -443,7 +443,7 @@ def _drip_server(payload, delay=0.2):
 def _plain_opener(port):
     import socket
 
-    def opener(host, _port):
+    def opener(host, _port, _register=None, _time_left=None):
         return socket.create_connection(("127.0.0.1", port), timeout=3)
 
     return opener
@@ -509,3 +509,87 @@ def test_production_opener_still_refuses_loopback(monkeypatch):
         (2, 1, 6, "", (_ip(93, 184, 216, 34), 443)), (2, 1, 6, "", (_ip(10, 0, 0, 5), 443))])
     with pytest.raises(fa.FetchError, match="refused address"):
         fa.safe_fetch_json("https://feed.example.com/x")
+
+
+def _assert_all_slots_free():
+    taken = 0
+    try:
+        while fa._fetch_slots.acquire(blocking=False):
+            taken += 1
+        assert taken == fa.MAX_CONCURRENT_FETCHES
+    finally:
+        for _ in range(taken):
+            fa._fetch_slots.release()
+
+
+def test_hanging_connect_is_cut_off_and_frees_the_slot():
+    import socket
+    import time
+
+    pair = []
+
+    def opener(host, _port, register, _time_left):
+        # Pretend to be a connect that never finishes: block until the
+        # watchdog shuts the registered socket down.
+        a, b = socket.socketpair()
+        pair.extend([a, b])
+        register(a)
+        a.recv(1)
+        raise OSError("connect aborted")
+
+    started = time.monotonic()
+    with pytest.raises(fa.FetchError):
+        fa.safe_fetch_json("https://feed.example.com/x", opener=opener, deadline=1)
+    assert time.monotonic() - started < 2.5
+    for s in pair:
+        s.close()
+    _assert_all_slots_free()
+
+
+def test_phase_timeouts_are_clamped_to_the_time_left():
+    assert fa._clamp(5, lambda: 0.5) == 0.5
+    assert fa._clamp(3, lambda: 10) == 3
+    with pytest.raises(fa.FetchError):
+        fa._clamp(3, lambda: 0)
+
+
+def test_only_two_addresses_are_tried(monkeypatch):
+    import socket
+
+    infos = [(2, 1, 6, "", (_ip(93, 184, 216, n), 443)) for n in (1, 2, 3, 4)]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: infos)
+    tried = []
+
+    class FakeSocket:
+        def __init__(self, *a):
+            pass
+
+        def settimeout(self, _t):
+            pass
+
+        def connect(self, address):
+            tried.append(address[0])
+            raise OSError("down")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, "socket", FakeSocket)
+    with pytest.raises(fa.FetchError):
+        fa.safe_fetch_json("https://feed.example.com/x")
+    assert tried == [_ip(93, 184, 216, 1), _ip(93, 184, 216, 2)]
+    monkeypatch.undo()
+    _assert_all_slots_free()
+
+
+def test_failed_timer_start_releases_the_slot(monkeypatch):
+    import threading
+
+    def boom(self):
+        raise RuntimeError("cannot start new thread")
+
+    monkeypatch.setattr(threading.Timer, "start", boom)
+    with pytest.raises(RuntimeError):
+        fa.safe_fetch_json("https://feed.example.com/x")
+    monkeypatch.undo()
+    _assert_all_slots_free()

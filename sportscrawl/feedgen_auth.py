@@ -194,7 +194,28 @@ def _address_ok(address: str) -> bool:
     return ip.is_global and not ip.is_multicast
 
 
-def _open_tls(host: str, port: int = 443) -> socket.socket:
+# We only ever try this many of the addresses a name resolves to, so a name
+# with dozens of dead addresses can't keep us busy.
+MAX_CONNECT_ADDRESSES = 2
+
+
+def _clamp(step_timeout: float, time_left: Optional[Callable[[], float]]) -> float:
+    """A step may take its own timeout, but never longer than what is left of
+    the whole deadline. If nothing is left we give up right here."""
+    if time_left is None:
+        return step_timeout
+    left = time_left()
+    if left <= 0:
+        raise FetchError("too slow")
+    return min(step_timeout, left)
+
+
+def _open_tls(
+    host: str,
+    port: int = 443,
+    register: Optional[Callable[[socket.socket], None]] = None,
+    time_left: Optional[Callable[[], float]] = None,
+) -> socket.socket:
     """Open a checked, encrypted connection to `host` (the production way).
 
     Plain words: we look the name up ourselves, refuse the whole answer if ANY
@@ -203,6 +224,11 @@ def _open_tls(host: str, port: int = 443) -> socket.socket:
     server can't show us a safe address for the check and a private one for
     the connection ("DNS rebinding"). The certificate and the host name are
     still verified by the default TLS settings.
+
+    `register` is told about each socket BEFORE it connects, so the watchdog
+    can shut it down even while the connect or TLS handshake is stuck.
+    `time_left` says how many seconds of the overall deadline remain; every
+    step's timeout is clamped to it.
     """
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -211,17 +237,35 @@ def _open_tls(host: str, port: int = 443) -> socket.socket:
     if not infos or not all(_address_ok(info[4][0]) for info in infos):
         raise FetchError("refused address")
     last_error = None  # type: Optional[Exception]
-    for family, kind, proto, _name, address in infos:
+    for family, kind, proto, _name, address in infos[:MAX_CONNECT_ADDRESSES]:
         raw = socket.socket(family, kind, proto)
         try:
-            raw.settimeout(FETCH_TIMEOUT[0])
+            if register is not None:
+                register(raw)
+            raw.settimeout(_clamp(FETCH_TIMEOUT[0], time_left))
             raw.connect(address)  # the IP we validated, not the name
-            raw.settimeout(FETCH_TIMEOUT[1])
+            raw.settimeout(_clamp(FETCH_TIMEOUT[1], time_left))
             context = ssl.create_default_context()  # keeps certificate checks
-            return context.wrap_socket(raw, server_hostname=host)
+            # Wrap first, shake hands second: that way we can register the
+            # wrapped socket (which now owns the connection) before the
+            # handshake can get stuck.
+            wrapped = context.wrap_socket(
+                raw, server_hostname=host, do_handshake_on_connect=False
+            )
+            raw = wrapped
+            if register is not None:
+                register(wrapped)
+            wrapped.settimeout(_clamp(FETCH_TIMEOUT[1], time_left))
+            wrapped.do_handshake()
+            return wrapped
         except Exception as exc:
             last_error = exc
-            raw.close()
+            try:
+                raw.close()
+            except Exception:
+                pass
+            if isinstance(exc, FetchError):
+                raise
     raise FetchError("connect failed: %s" % type(last_error).__name__)
 
 
@@ -234,7 +278,7 @@ _READ_PIECE = 4096
 
 def safe_fetch_json(
     url: str,
-    opener: Callable[[str, int], socket.socket] = _open_tls,
+    opener: Callable[..., socket.socket] = _open_tls,
     deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     """GET a small JSON object over HTTPS, refusing anything inward-facing.
@@ -248,7 +292,8 @@ def safe_fetch_json(
     timer cuts the socket when time is up, which makes any read that is stuck
     waiting for a slow server fail right away.
 
-    `opener` makes the connection; tests swap it for a plain local one. The
+    `opener(host, port, register, time_left)` makes the connection; tests
+    swap it for a plain local one. The
     default checks every address and connects to the checked IP (see _open_tls).
     """
     parts = urlsplit(url)
@@ -262,6 +307,18 @@ def safe_fetch_json(
         raise FetchError("too many fetches at once")
     holder = {}  # type: Dict[str, Any]
     timed_out = threading.Event()
+    total = float(FETCH_DEADLINE_SECONDS if deadline is None else deadline)
+    ends_at = time.monotonic() + total
+
+    def time_left() -> float:
+        return ends_at - time.monotonic()
+
+    def register(new_sock: socket.socket) -> None:
+        # Remember the socket the moment it exists (before it connects), so
+        # the watchdog can reach it. If time already ran out, cut it now.
+        holder["sock"] = new_sock
+        if timed_out.is_set():
+            cut_off()
 
     def cut_off() -> None:
         timed_out.set()
@@ -274,21 +331,20 @@ def safe_fetch_json(
             except Exception:
                 pass
 
-    timer = threading.Timer(
-        FETCH_DEADLINE_SECONDS if deadline is None else deadline, cut_off
-    )
+    timer = threading.Timer(total, cut_off)
     timer.daemon = True
-    timer.start()
     conn = None
     try:
+        timer.start()  # inside the try: if it fails, the slot is still freed
         try:
-            sock = opener(host, 443)
+            sock = opener(host, 443, register, time_left)
             holder["sock"] = sock
             if timed_out.is_set():
                 cut_off()
                 raise FetchError("too slow")
             conn = http.client.HTTPSConnection(host, 443, timeout=FETCH_TIMEOUT[1])
             conn.sock = sock  # already connected: http.client won't dial again
+            sock.settimeout(_clamp(FETCH_TIMEOUT[1], time_left))
             conn.request(
                 "GET",
                 path,
@@ -298,11 +354,13 @@ def safe_fetch_json(
                     "Connection": "close",
                 },
             )
+            sock.settimeout(_clamp(FETCH_TIMEOUT[1], time_left))
             response = conn.getresponse()
             if response.status != 200:  # includes every redirect (3xx)
                 raise FetchError("bad status")
             body = b""
             while True:
+                sock.settimeout(_clamp(FETCH_TIMEOUT[1], time_left))
                 chunk = response.read(_READ_PIECE)
                 if not chunk:
                     break
