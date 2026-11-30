@@ -1,0 +1,470 @@
+"""Who is asking? Checking a Bluesky "service auth" token.
+
+When someone opens our custom feed, their Bluesky app can attach a small signed
+token (a JWT) that says "this request comes from account X". This file checks
+that token, so the feed can show X their own list. It is the only place we
+trust anything the caller says about themselves.
+
+The pieces, in plain words:
+- decode_multikey / encode_multikey: turn the text form of a public key (as it
+  appears in an account's DID document) into a key object, and back.
+- safe_host / safe_fetch_json: fetch a JSON document from the internet, but
+  refuse addresses that point back inside our own machine or network (so a
+  stranger can't trick us into poking at private things).
+- DidResolver: looks up an account's DID document (which holds its public
+  signing key), remembers answers for a while, and limits how often we go out
+  to the network.
+- verify_service_jwt: the checker itself. It never raises: any problem at all
+  just means "not verified", and the caller serves the reader as anonymous.
+
+This file is domain-neutral: it knows nothing about what the feed contains.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import collections
+import ipaddress
+import json
+import re
+import socket
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import urlsplit
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import (
+    encode_dss_signature,
+)
+
+from sportscrawl.http import USER_AGENT, FetchError
+
+# ---------------------------------------------------------------- constants
+
+MAX_AUTH_HEADER = 8192  # bytes; a real token is far smaller
+CLOCK_SKEW_SECONDS = 30  # how far off the two clocks may be
+EXPECTED_LXM = "app.bsky.feed.getFeedSkeleton"
+BAD_TYPS = frozenset({"at+jwt", "refresh+jwt", "dpop+jwt"})  # other kinds of token
+
+DID_CACHE_TTL = 3600  # remember a good DID document for an hour
+DID_NEGATIVE_TTL = 60  # remember a failed lookup for a minute
+DID_CACHE_MAX = 5000
+MAX_RESOLVES_PER_MINUTE = 60  # total outbound DID fetches, across everyone
+MAX_DOC_BYTES = 65536
+FETCH_TIMEOUT = (3, 5)  # (connect, read) seconds
+
+PLC_DIRECTORY = "https://plc.directory"
+
+# The two curves Bluesky accounts use, and the alg name each goes with.
+_ALG_CURVE = {"ES256K": "secp256k1", "ES256": "secp256r1"}
+_CURVES = {"secp256k1": ec.SECP256K1, "secp256r1": ec.SECP256R1}
+# Group orders (n). A "low-S" signature has s <= n/2.
+_ORDERS = {
+    "secp256k1": int(
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16
+    ),
+    "secp256r1": int(
+        "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16
+    ),
+}
+# Multicodec prefixes (as varint bytes) for compressed public keys.
+_CODEC_PREFIX = {
+    "secp256k1": b"\xe7\x01",
+    "secp256r1": b"\x80\x24",
+}
+
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_B64URL = re.compile(r"^[A-Za-z0-9_-]*$")
+_PLC_ID = re.compile(r"^[a-z2-7]{24}$")
+_LABEL = re.compile(r"^[a-z0-9-]{1,63}$")
+
+
+# --------------------------------------------------------------- multikey
+
+
+def _b58decode(text: str) -> bytes:
+    """Base58 (bitcoin alphabet) to bytes. Written here to avoid a dependency."""
+    number = 0
+    for char in text:
+        index = _B58.find(char)
+        if index < 0:
+            raise ValueError("bad base58 character")
+        number = number * 58 + index
+    body = number.to_bytes((number.bit_length() + 7) // 8, "big")
+    # Each leading '1' stands for one leading zero byte.
+    zeros = len(text) - len(text.lstrip("1"))
+    return b"\x00" * zeros + body
+
+
+def _b58encode(data: bytes) -> str:
+    number = int.from_bytes(data, "big")
+    out = ""
+    while number:
+        number, rest = divmod(number, 58)
+        out = _B58[rest] + out
+    zeros = len(data) - len(data.lstrip(b"\x00"))
+    return "1" * zeros + out
+
+
+def decode_multikey(text: str) -> Tuple[str, ec.EllipticCurvePublicKey]:
+    """Read a "publicKeyMultibase" string. Returns (curve_name, public_key).
+
+    Layout: 'z' (base58btc), then a 2-byte codec tag, then a 33-byte
+    compressed point. Anything unexpected raises ValueError.
+    """
+    if not isinstance(text, str) or not text.startswith("z"):
+        raise ValueError("multikey must start with z")
+    raw = _b58decode(text[1:])
+    for curve_name, prefix in _CODEC_PREFIX.items():
+        if raw.startswith(prefix):
+            point = raw[len(prefix):]
+            if len(point) != 33:
+                raise ValueError("wrong key length")
+            try:
+                key = ec.EllipticCurvePublicKey.from_encoded_point(
+                    _CURVES[curve_name](), point
+                )
+            except Exception:
+                raise ValueError("not a valid curve point")
+            return curve_name, key
+    raise ValueError("unknown key codec")
+
+
+def encode_multikey(curve_name: str, public_key: ec.EllipticCurvePublicKey) -> str:
+    """The reverse of decode_multikey (used by tests and diagnostics)."""
+    if curve_name not in _CODEC_PREFIX:
+        raise ValueError("unknown curve")
+    point = public_key.public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint
+    )
+    return "z" + _b58encode(_CODEC_PREFIX[curve_name] + point)
+
+
+# ------------------------------------------------------------ safe fetching
+
+
+def safe_host(host: str) -> bool:
+    """Is this a plain public-looking DNS name we are willing to contact?
+
+    Rejects anything that could point inside our own network: IP literals,
+    localhost, ports, paths, user@host tricks, and a few private-only suffixes.
+    """
+    if not isinstance(host, str) or not host or len(host) > 253:
+        return False
+    if host != host.lower():
+        return False
+    if any(c in host for c in "%:/@[]\\ ?#"):
+        return False
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    for label in labels:
+        if not _LABEL.match(label) or label.startswith("-") or label.endswith("-"):
+            return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    if labels[-1].isdigit():  # looks like a number, e.g. a weird IPv4 form
+        return False
+    if labels[-1] in ("localhost", "local", "internal", "arpa"):
+        return False
+    return True
+
+
+def _address_ok(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%")[0])
+    return not (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def safe_fetch_json(url: str) -> Dict[str, Any]:
+    """GET a small JSON object over HTTPS, refusing anything inward-facing.
+
+    HTTPS only, no redirects, short timeouts, and the body is read in pieces
+    and cut off at MAX_DOC_BYTES. Raises FetchError for any problem.
+
+    Residual risk: we check the host's addresses and then let `requests`
+    connect, so a hostile DNS server could answer differently the second time
+    ("DNS rebinding"). The caps and the rate limit keep that small.
+    """
+    import requests  # imported here so this file loads without it
+
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme != "https" or parts.netloc != host or not safe_host(host):
+        raise FetchError("refused url")
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        raise FetchError("dns failure")
+    if not infos or not all(_address_ok(info[4][0]) for info in infos):
+        raise FetchError("refused address")
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            timeout=FETCH_TIMEOUT,
+            allow_redirects=False,
+            stream=True,
+        )
+    except requests.RequestException:
+        raise FetchError("request failed")
+    try:
+        if response.status_code != 200:
+            raise FetchError("bad status")
+        body = b""
+        for chunk in response.iter_content(chunk_size=8192):
+            body += chunk
+            if len(body) > MAX_DOC_BYTES:
+                raise FetchError("document too large")
+    except requests.RequestException:
+        raise FetchError("read failed")
+    finally:
+        response.close()
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except ValueError:
+        raise FetchError("not json")
+    if not isinstance(data, dict):
+        raise FetchError("not an object")
+    return data
+
+
+# ------------------------------------------------------------ DID resolver
+
+
+@dataclass(frozen=True)
+class DidDoc:
+    did: str
+    signing_key_multibase: str
+    pds_url: Optional[str]
+
+
+def parse_did_doc(did: str, doc: Any) -> Optional[DidDoc]:
+    """Pull the signing key and PDS address out of a DID document (pure)."""
+    if not isinstance(doc, dict) or doc.get("id") != did:
+        return None
+    key = None
+    for method in doc.get("verificationMethod") or []:
+        if (
+            isinstance(method, dict)
+            and method.get("id") in (did + "#atproto", "#atproto")
+            and method.get("type") == "Multikey"
+            and isinstance(method.get("publicKeyMultibase"), str)
+        ):
+            key = method["publicKeyMultibase"]
+            break
+    if key is None:
+        return None
+    pds = None
+    for service in doc.get("service") or []:
+        if (
+            isinstance(service, dict)
+            and service.get("id") in (did + "#atproto_pds", "#atproto_pds")
+            and service.get("type") == "AtprotoPersonalDataServer"
+            and isinstance(service.get("serviceEndpoint"), str)
+        ):
+            endpoint = service["serviceEndpoint"]
+            parts = urlsplit(endpoint)
+            if (
+                parts.scheme == "https"
+                and parts.hostname
+                and parts.netloc == parts.hostname
+                and safe_host(parts.hostname)
+            ):
+                pds = "https://" + parts.hostname
+            break
+    return DidDoc(did, key, pds)
+
+
+class DidResolver:
+    """Look up account DID documents, with caching and a politeness limit."""
+
+    def __init__(
+        self,
+        fetch_json: Callable[[str], Dict[str, Any]] = safe_fetch_json,
+        clock: Callable[[], float] = None,
+        ttl: int = DID_CACHE_TTL,
+    ) -> None:
+        import time
+
+        self._fetch = fetch_json
+        self._clock = clock or time.time
+        self._ttl = ttl
+        self._lock = threading.Lock()
+        # did -> (expires_at, DidDoc or None); oldest entries come first.
+        self._cache = collections.OrderedDict()  # type: collections.OrderedDict
+        self._fetch_times = collections.deque()  # type: collections.deque
+
+    def _url_for(self, did: str) -> Optional[str]:
+        if did.startswith("did:plc:"):
+            if _PLC_ID.match(did[len("did:plc:"):]):
+                return "%s/%s" % (PLC_DIRECTORY, did)
+            return None
+        if did.startswith("did:web:"):
+            host = did[len("did:web:"):]
+            if safe_host(host):
+                return "https://%s/.well-known/did.json" % host
+        return None
+
+    def _store(self, did: str, doc: Optional[DidDoc], ttl: float, now: float) -> None:
+        self._cache.pop(did, None)
+        self._cache[did] = (now + ttl, doc)
+        while len(self._cache) > DID_CACHE_MAX:
+            self._cache.popitem(last=False)  # drop the oldest
+
+    def resolve(self, did: str, force: bool = False) -> Optional[DidDoc]:
+        """Return the account's DidDoc, or None if unknown/unsafe/rate limited."""
+        if not isinstance(did, str):
+            return None
+        url = self._url_for(did)
+        if url is None:
+            return None
+        now = self._clock()
+        with self._lock:
+            entry = self._cache.get(did)
+            if entry is not None and entry[0] > now:
+                if not force or entry[1] is None:
+                    return entry[1]
+            # Politeness limit on real outbound fetches.
+            while self._fetch_times and self._fetch_times[0] <= now - 60:
+                self._fetch_times.popleft()
+            if len(self._fetch_times) >= MAX_RESOLVES_PER_MINUTE:
+                return None
+            self._fetch_times.append(now)
+        # Fetch outside the lock so one slow lookup doesn't block everyone.
+        doc = None
+        try:
+            doc = parse_did_doc(did, self._fetch(url))
+        except Exception:
+            doc = None
+        with self._lock:
+            self._store(did, doc, self._ttl if doc else DID_NEGATIVE_TTL, now)
+        return doc
+
+
+# -------------------------------------------------------------- the checker
+
+
+def _b64(part: str) -> bytes:
+    if not _B64URL.match(part):
+        raise ValueError("bad base64url")
+    try:
+        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+    except (binascii.Error, ValueError):
+        raise ValueError("bad base64url")
+
+
+def _json_object(part: str) -> Dict[str, Any]:
+    value = json.loads(_b64(part).decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("not an object")
+    return value
+
+
+def _signature_ok(
+    doc: Optional[DidDoc], alg: str, signing_input: bytes, signature: bytes
+) -> bool:
+    if doc is None:
+        return False
+    try:
+        curve_name, key = decode_multikey(doc.signing_key_multibase)
+        if curve_name != _ALG_CURVE[alg]:
+            return False
+        r = int.from_bytes(signature[:32], "big")
+        s = int.from_bytes(signature[32:], "big")
+        if r == 0 or s == 0 or s > _ORDERS[curve_name] // 2:  # low-S only
+            return False
+        key.verify(
+            encode_dss_signature(r, s), signing_input, ec.ECDSA(hashes.SHA256())
+        )
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+    except Exception:
+        return False
+
+
+def verify_service_jwt(
+    token: Optional[str],
+    *,
+    audience: str,
+    lxm: str,
+    resolver: DidResolver,
+    now: int,
+) -> Optional[str]:
+    """Return the verified account DID, or None. Never raises.
+
+    `token` is the value of the HTTP Authorization header ("Bearer <jwt>").
+    `audience` is our own did:web. `now` is epoch seconds.
+    """
+    try:
+        return _verify(token, audience, lxm, resolver, now)
+    except Exception:
+        return None
+
+
+def _verify(token, audience, lxm, resolver, now) -> Optional[str]:
+    if not isinstance(token, str) or len(token.encode("utf-8", "replace")) > MAX_AUTH_HEADER:
+        return None
+    scheme, _, jwt = token.partition(" ")
+    if scheme != "Bearer" or not jwt or " " in jwt:
+        return None
+    parts = jwt.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        header = _json_object(parts[0])
+        payload = _json_object(parts[1])
+        signature = _b64(parts[2])
+    except ValueError:  # includes bad JSON and bad utf-8
+        return None
+    alg = header.get("alg")
+    if not isinstance(alg, str) or alg not in _ALG_CURVE:
+        return None
+    if header.get("typ") in BAD_TYPS:
+        return None
+    if len(signature) != 64:
+        return None
+    iss = payload.get("iss")
+    if (
+        not isinstance(iss, str)
+        or "#" in iss
+        or not (iss.startswith("did:plc:") or iss.startswith("did:web:"))
+    ):
+        return None
+    if payload.get("aud") not in (audience, audience + "#bsky_fg"):
+        return None
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, int):
+        return None
+    if now > exp + CLOCK_SKEW_SECONDS:
+        return None
+    if "iat" in payload:
+        iat = payload["iat"]
+        if isinstance(iat, bool) or not isinstance(iat, (int, float)):
+            return None
+        if iat > now + CLOCK_SKEW_SECONDS:
+            return None
+    if "lxm" in payload and payload["lxm"] != lxm:
+        return None
+
+    signing_input = (parts[0] + "." + parts[1]).encode("ascii")
+    if _signature_ok(resolver.resolve(iss), alg, signing_input, signature):
+        return iss
+    # Maybe the account rotated its key: look again, once, bypassing the cache.
+    if _signature_ok(resolver.resolve(iss, force=True), alg, signing_input, signature):
+        return iss
+    return None

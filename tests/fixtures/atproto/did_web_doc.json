@@ -1,0 +1,19 @@
+{
+  "@context": ["https://www.w3.org/ns/did/v1"],
+  "id": "did:web:reader.example.com",
+  "verificationMethod": [
+    {
+      "id": "#atproto",
+      "type": "Multikey",
+      "controller": "did:web:reader.example.com",
+      "publicKeyMultibase": "zDnaeuyo5JnaZ1DswcHhqH18YhZstrfryQ16Q6dd98FyZCkL1"
+    }
+  ],
+  "service": [
+    {
+      "id": "did:web:reader.example.com#atproto_pds",
+      "type": "AtprotoPersonalDataServer",
+      "serviceEndpoint": "https://pds.example.com"
+    }
+  ]
+}
